@@ -1,6 +1,7 @@
 """API routes for the application."""
 
 import os
+import re
 import uuid
 import logging
 from pathlib import Path
@@ -26,6 +27,17 @@ router = APIRouter(prefix="/api")
 
 voice_service = VoiceService()
 audio_service = AudioService()
+
+
+def _safe_filename_part(name: str) -> str:
+    """Reduce a user-supplied name to a single, safe filename component.
+
+    Strips any directory part and disallows characters that could be used to
+    traverse out of VOICES_DIR (path separators, '..', etc.).
+    """
+    base = os.path.basename(name or "")
+    base = re.sub(r"[^A-Za-z0-9._-]", "_", base).strip("._")
+    return base or "voice"
 
 
 @router.get("/voices", response_model=List[VoiceProfile])
@@ -73,9 +85,13 @@ async def upload_voice(file: UploadFile = File(...), name: str = Form(...)):
                 400, f"File too large. Max {settings.MAX_AUDIO_SIZE_MB}MB"
             )
 
-        # save raw
-        raw_path = settings.VOICES_DIR / f"{name}_{uuid.uuid4().hex[:8]}{file_ext}"
-        raw_path.parent.mkdir(parents=True, exist_ok=True)
+        # save raw (sanitize the user-supplied name so it cannot escape VOICES_DIR)
+        safe_name = _safe_filename_part(name)
+        voices_dir = settings.VOICES_DIR.resolve()
+        raw_path = (voices_dir / f"{safe_name}_{uuid.uuid4().hex[:8]}{file_ext}").resolve()
+        if raw_path.parent != voices_dir:
+            raise HTTPException(400, "Invalid voice name")
+        voices_dir.mkdir(parents=True, exist_ok=True)
         with open(raw_path, "wb") as f:
             f.write(content)
         logger.info(f"Saved voice file to: {raw_path}")
@@ -117,10 +133,12 @@ async def record_voice(recording: AudioRecording):
         logger.info(f"Saving recorded voice: {recording.name}")
 
         # Use container extension from client format; default webm
-        ext = (recording.format or "webm").lower().lstrip(".")
-        raw_path = (
-            settings.VOICES_DIR / f"{recording.name}_{uuid.uuid4().hex[:8]}.{ext}"
-        )
+        ext = re.sub(r"[^a-z0-9]", "", (recording.format or "webm").lower()) or "webm"
+        safe_name = _safe_filename_part(recording.name)
+        voices_dir = settings.VOICES_DIR.resolve()
+        raw_path = (voices_dir / f"{safe_name}_{uuid.uuid4().hex[:8]}.{ext}").resolve()
+        if raw_path.parent != voices_dir:
+            raise HTTPException(400, "Invalid voice name")
 
         # Write raw and convert to wav
         wav_path = audio_service.base64_to_audio(
